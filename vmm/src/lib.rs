@@ -1800,6 +1800,11 @@ impl RequestHandler for Vmm {
         if self.vm_config.is_some() {
             return Err(VmError::VmAlreadyCreated);
         }
+        if self.seccomp_action == SeccompAction::Trap
+            && config.memory.external_snapshot_handler.is_some()
+        {
+            return Err(VmError::ExternalSnapshotHandlerSeccomp);
+        }
 
         self.vm_config = Some(Arc::new(Mutex::new(*config)));
         self.console_info =

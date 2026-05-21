@@ -7,12 +7,14 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read as _, Seek, SeekFrom};
+use std::io::{self, Read as _, Seek, SeekFrom, Write as _};
 use std::ops::{BitAnd, Not, Sub};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Barrier, Mutex};
@@ -127,6 +129,100 @@ const MPOL_MF_MOVE: u32 = 1 << 1;
 const PLATFORM_DEVICE_AREA_SIZE: u64 = 1 << 20;
 
 const MAX_PREFAULT_THREAD_COUNT: usize = 16;
+
+static EXTERNAL_SNAPSHOT_SIGCHLD_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Serialize)]
+struct ExternalSnapshotMapping {
+    guest_physical_addr: u64,
+    length: u64,
+    fd_no: RawFd,
+    fd_offset: u64,
+}
+
+#[derive(Debug)]
+struct ExternalSnapshotFd {
+    fd: RawFd,
+}
+
+impl ExternalSnapshotFd {
+    fn duplicate(source: RawFd) -> io::Result<Self> {
+        // SAFETY: FFI call. `source` is checked by the kernel.
+        let fd = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 3) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self { fd })
+        }
+    }
+
+    fn clear_cloexec(fd: RawFd) -> io::Result<()> {
+        // SAFETY: FFI call. `fd` is checked by the kernel.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // SAFETY: FFI call. `fd` is checked by the kernel.
+        let ret = unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
+        if ret < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl AsRawFd for ExternalSnapshotFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd
+    }
+}
+
+impl Drop for ExternalSnapshotFd {
+    fn drop(&mut self) {
+        // SAFETY: `fd` is owned by this wrapper and closed exactly once here.
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
+
+struct SigchldDefaultGuard {
+    previous: libc::sigaction,
+}
+
+impl SigchldDefaultGuard {
+    fn new() -> io::Result<Self> {
+        // SAFETY: Zeroed sigaction is valid as a base before fields are
+        // initialized below.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = libc::SIG_DFL;
+        action.sa_flags = 0;
+        // SAFETY: `action.sa_mask` is a valid sigset_t.
+        let ret = unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // SAFETY: Zeroed sigaction is valid storage for the kernel to fill.
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: Pointers reference valid sigaction storage. Restored on drop.
+        let ret = unsafe { libc::sigaction(libc::SIGCHLD, &action, &mut previous) };
+        if ret < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self { previous })
+        }
+    }
+}
+
+impl Drop for SigchldDefaultGuard {
+    fn drop(&mut self) {
+        // SAFETY: `previous` was returned by sigaction for SIGCHLD.
+        let _ = unsafe { libc::sigaction(libc::SIGCHLD, &self.previous, std::ptr::null_mut()) };
+    }
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct HotPlugState {
@@ -258,6 +354,7 @@ pub struct MemoryManager {
     prefault: bool,
     thp: bool,
     user_provided_zones: bool,
+    external_snapshot_handler: Option<PathBuf>,
     snapshot_memory_ranges: MemoryRangeTable,
     memory_zones: MemoryZones,
     log_dirty: bool, // Enable dirty logging for created RAM regions
@@ -341,6 +438,10 @@ pub enum Error {
     /// Cannot restore VM because source URL is missing
     #[error("Cannot restore VM because source URL is missing")]
     RestoreMissingSourceUrl,
+
+    /// Cannot restore VM because external memory snapshots are not supported.
+    #[error("Cannot restore VM because external memory snapshots are not supported")]
+    ExternalSnapshotRestoreUnsupported,
 
     /// Cannot create the system allocator
     #[error("Cannot create the system allocator")]
@@ -1737,6 +1838,7 @@ impl MemoryManager {
             hugepage_size: config.hugepage_size,
             prefault: config.prefault,
             user_provided_zones,
+            external_snapshot_handler: config.external_snapshot_handler.clone(),
             snapshot_memory_ranges: MemoryRangeTable::default(),
             memory_zones,
             guest_ram_mappings: Vec::new(),
@@ -1771,6 +1873,9 @@ impl MemoryManager {
 
             let mem_snapshot: MemoryManagerSnapshotData =
                 snapshot.to_state().map_err(Error::Restore)?;
+            if mem_snapshot.external_snapshot.is_some() {
+                return Err(Error::ExternalSnapshotRestoreUnsupported);
+            }
 
             let mm = MemoryManager::new(
                 vm,
@@ -2538,6 +2643,214 @@ impl MemoryManager {
         &mut self.memory_zones
     }
 
+    fn external_snapshot_ranges(&self) -> Vec<MemoryRange> {
+        let mut ranges = Vec::new();
+
+        for memory_zone in self.memory_zones.values() {
+            for region in memory_zone.regions() {
+                ranges.push(MemoryRange {
+                    gpa: region.start_addr().raw_value(),
+                    length: region.len(),
+                });
+            }
+
+            if let Some(virtio_mem_zone) = memory_zone.virtio_mem_zone() {
+                let plugged_ranges = virtio_mem_zone.plugged_ranges();
+                ranges.extend_from_slice(plugged_ranges.regions());
+            }
+        }
+
+        ranges.sort_by_key(|range| range.gpa);
+        ranges
+    }
+
+    fn external_snapshot_mappings_from_ranges(
+        guest_memory: &GuestMemoryMmap,
+        ranges: Vec<MemoryRange>,
+    ) -> std::result::Result<(Vec<ExternalSnapshotMapping>, Vec<ExternalSnapshotFd>), MigratableError>
+    {
+        let mut duplicated_fds = Vec::new();
+        let mut fd_map = HashMap::new();
+        let mut mappings = Vec::new();
+
+        for range in ranges {
+            let region = guest_memory
+                .find_region(GuestAddress(range.gpa))
+                .ok_or_else(|| {
+                    MigratableError::Snapshot(anyhow!(
+                        "Could not find guest memory region for external snapshot range at {:#x}",
+                        range.gpa
+                    ))
+                })?;
+
+            let region_start = region.start_addr().raw_value();
+            let range_end = range.gpa.checked_add(range.length).ok_or_else(|| {
+                MigratableError::Snapshot(anyhow!(
+                    "External snapshot range overflows: gpa={:#x}, length={:#x}",
+                    range.gpa,
+                    range.length
+                ))
+            })?;
+            let region_end = region_start.checked_add(region.len()).ok_or_else(|| {
+                MigratableError::Snapshot(anyhow!(
+                    "External snapshot region overflows: gpa={:#x}, length={:#x}",
+                    region_start,
+                    region.len()
+                ))
+            })?;
+            if range.gpa < region_start || range_end > region_end {
+                return Err(MigratableError::Snapshot(anyhow!(
+                    "External snapshot range gpa={:#x}, length={:#x} crosses guest memory region gpa={:#x}, length={:#x}",
+                    range.gpa,
+                    range.length,
+                    region_start,
+                    region.len()
+                )));
+            }
+
+            let file_offset = region.file_offset().ok_or_else(|| {
+                MigratableError::Snapshot(anyhow!(
+                    "External snapshot range at {:#x} is not FD-backed",
+                    range.gpa
+                ))
+            })?;
+            if (region.flags() & libc::MAP_SHARED) != libc::MAP_SHARED {
+                return Err(MigratableError::Snapshot(anyhow!(
+                    "External snapshot range at {:#x} is not MAP_SHARED",
+                    range.gpa
+                )));
+            }
+
+            let source_fd = file_offset.file().as_raw_fd();
+            let fd_no = if let Some(fd_no) = fd_map.get(&source_fd) {
+                *fd_no
+            } else {
+                let duplicated_fd = ExternalSnapshotFd::duplicate(source_fd).map_err(|e| {
+                    MigratableError::Snapshot(anyhow!(
+                        "Failed to duplicate external snapshot fd {source_fd}: {e}"
+                    ))
+                })?;
+                let fd_no = duplicated_fd.as_raw_fd();
+                duplicated_fds.push(duplicated_fd);
+                fd_map.insert(source_fd, fd_no);
+                fd_no
+            };
+
+            let range_region_offset = range.gpa.checked_sub(region_start).ok_or_else(|| {
+                MigratableError::Snapshot(anyhow!(
+                    "External snapshot range at {:#x} starts before region at {:#x}",
+                    range.gpa,
+                    region_start
+                ))
+            })?;
+            let fd_offset = file_offset
+                .start()
+                .checked_add(range_region_offset)
+                .ok_or_else(|| {
+                    MigratableError::Snapshot(anyhow!(
+                        "External snapshot fd offset overflows for range at {:#x}",
+                        range.gpa
+                    ))
+                })?;
+
+            mappings.push(ExternalSnapshotMapping {
+                guest_physical_addr: range.gpa,
+                length: range.length,
+                fd_no,
+                fd_offset,
+            });
+        }
+
+        Ok((mappings, duplicated_fds))
+    }
+
+    fn external_snapshot_mappings(
+        &self,
+    ) -> std::result::Result<(Vec<ExternalSnapshotMapping>, Vec<ExternalSnapshotFd>), MigratableError>
+    {
+        let guest_memory = self.guest_memory.memory();
+        Self::external_snapshot_mappings_from_ranges(&guest_memory, self.external_snapshot_ranges())
+    }
+
+    fn execute_external_snapshot_handler(
+        handler: &Path,
+        mappings: &[ExternalSnapshotMapping],
+        duplicated_fds: &[ExternalSnapshotFd],
+    ) -> std::result::Result<Vec<u8>, MigratableError> {
+        let input = serde_json::to_vec(mappings).map_err(|e| {
+            MigratableError::Snapshot(anyhow!("Failed to serialize external snapshot input: {e}"))
+        })?;
+        let child_fds: Vec<RawFd> = duplicated_fds.iter().map(AsRawFd::as_raw_fd).collect();
+        let _sigchld_lock = EXTERNAL_SNAPSHOT_SIGCHLD_LOCK.lock().map_err(|_| {
+            MigratableError::Snapshot(anyhow!("External snapshot SIGCHLD lock is poisoned"))
+        })?;
+        let _sigchld_guard = SigchldDefaultGuard::new().map_err(|e| {
+            MigratableError::Snapshot(anyhow!(
+                "Failed to configure SIGCHLD for external snapshot handler: {e}"
+            ))
+        })?;
+
+        let mut command = Command::new(handler);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: The pre-exec closure only uses async-signal-safe fcntl calls
+        // through ExternalSnapshotFd::clear_cloexec and does not allocate.
+        unsafe {
+            command.pre_exec(move || {
+                for fd in &child_fds {
+                    ExternalSnapshotFd::clear_cloexec(*fd)?;
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = command.spawn().map_err(|e| {
+            MigratableError::Snapshot(anyhow!(
+                "Failed to spawn external snapshot handler {handler:?}: {e}"
+            ))
+        })?;
+
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(MigratableError::Snapshot(anyhow!(
+                "External snapshot handler stdin is unavailable"
+            )));
+        };
+        if let Err(e) = stdin.write_all(&input) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(MigratableError::Snapshot(anyhow!(
+                "Failed to write external snapshot input: {e}"
+            )));
+        }
+        drop(stdin);
+
+        let output = child.wait_with_output().map_err(|e| {
+            MigratableError::Snapshot(anyhow!("Failed waiting for external snapshot handler: {e}"))
+        })?;
+
+        if !output.status.success() {
+            return Err(MigratableError::Snapshot(anyhow!(
+                "External snapshot handler failed with status {:?}: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+
+        Ok(output.stdout)
+    }
+
+    fn run_external_snapshot_handler(
+        &self,
+        handler: &Path,
+    ) -> std::result::Result<Vec<u8>, MigratableError> {
+        let (mappings, duplicated_fds) = self.external_snapshot_mappings()?;
+        Self::execute_external_snapshot_handler(handler, &mappings, &duplicated_fds)
+    }
+
     pub fn memory_range_table(
         &self,
         snapshot: bool,
@@ -2577,7 +2890,10 @@ impl MemoryManager {
         Ok(table)
     }
 
-    pub fn snapshot_data(&self) -> MemoryManagerSnapshotData {
+    fn snapshot_data_with_external_snapshot(
+        &self,
+        external_snapshot: Option<Vec<u8>>,
+    ) -> MemoryManagerSnapshotData {
         MemoryManagerSnapshotData {
             memory_ranges: self.snapshot_memory_ranges.clone(),
             guest_ram_mappings: self.guest_ram_mappings.clone(),
@@ -2589,7 +2905,12 @@ impl MemoryManager {
             next_memory_slot: self.next_memory_slot.load(Ordering::SeqCst),
             selected_slot: self.selected_slot,
             next_hotplug_slot: self.next_hotplug_slot,
+            external_snapshot,
         }
+    }
+
+    pub fn snapshot_data(&self) -> MemoryManagerSnapshotData {
+        self.snapshot_data_with_external_snapshot(None)
     }
 
     pub fn memory_slot_fds(&self) -> HashMap<u32, RawFd> {
@@ -3047,6 +3368,8 @@ pub struct MemoryManagerSnapshotData {
     next_memory_slot: u32,
     selected_slot: usize,
     next_hotplug_slot: usize,
+    #[serde(default)]
+    external_snapshot: Option<Vec<u8>>,
 }
 
 impl Snapshottable for MemoryManager {
@@ -3055,6 +3378,15 @@ impl Snapshottable for MemoryManager {
     }
 
     fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
+        if let Some(handler) = self.external_snapshot_handler.clone() {
+            let external_snapshot = self.run_external_snapshot_handler(&handler)?;
+            self.snapshot_memory_ranges = MemoryRangeTable::default();
+
+            return Ok(Snapshot::from_data(SnapshotData::new_from_state(
+                &self.snapshot_data_with_external_snapshot(Some(external_snapshot)),
+            )?));
+        }
+
         let memory_ranges = self.memory_range_table(true)?;
 
         // Store locally this list of ranges as it will be used through the
@@ -3309,11 +3641,20 @@ impl Migratable for MemoryManager {
 
 #[cfg(test)]
 mod unit_tests {
+    use std::fs;
     use std::io::Write;
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
     use std::os::unix::fs::FileExt;
+    use std::os::unix::fs::PermissionsExt;
 
-    use super::{next_data_extent, write_region_sparse};
+    use serde_json::Value;
+    use vm_memory::GuestAddress;
+
+    use super::{
+        ExternalSnapshotFd, ExternalSnapshotMapping, MemoryManager, MmapRegion, next_data_extent,
+        write_region_sparse,
+    };
+    use crate::GuestMemoryMmap;
 
     fn make_memfd(size: u64) -> std::fs::File {
         // SAFETY: memfd_create is a self-contained syscall; we own the
@@ -3339,6 +3680,177 @@ mod unit_tests {
             cursor = off + len;
         }
         Ok(out)
+    }
+
+    fn write_executable(path: &std::path::Path, content: &str) {
+        fs::write(path, content).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    fn assert_snapshot_error_contains(err: vm_migration::MigratableError, expected: &str) {
+        match err {
+            vm_migration::MigratableError::Snapshot(source) => {
+                let source = source.to_string();
+                assert!(
+                    source.contains(expected),
+                    "snapshot error {source:?} did not contain {expected:?}"
+                );
+            }
+            other => panic!("unexpected migratable error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn external_snapshot_mapping_requires_fd_backed_memory() {
+        let region =
+            crate::GuestRegionMmap::new(MmapRegion::new(4096).unwrap(), GuestAddress(0x1000))
+                .unwrap();
+        let guest_memory =
+            GuestMemoryMmap::from_arc_regions(vec![std::sync::Arc::new(region)]).unwrap();
+
+        let err = MemoryManager::external_snapshot_mappings_from_ranges(
+            &guest_memory,
+            vec![super::MemoryRange {
+                gpa: 0x1000,
+                length: 4096,
+            }],
+        )
+        .unwrap_err();
+
+        assert_snapshot_error_contains(err, "not FD-backed");
+    }
+
+    #[test]
+    fn external_snapshot_mapping_requires_shared_memory() {
+        let region = MemoryManager::create_ram_region(
+            &None,
+            0,
+            GuestAddress(0x1000),
+            8192,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let guest_memory = GuestMemoryMmap::from_arc_regions(vec![region]).unwrap();
+
+        let err = MemoryManager::external_snapshot_mappings_from_ranges(
+            &guest_memory,
+            vec![super::MemoryRange {
+                gpa: 0x1000,
+                length: 4096,
+            }],
+        )
+        .unwrap_err();
+
+        assert_snapshot_error_contains(err, "not MAP_SHARED");
+    }
+
+    #[test]
+    fn external_snapshot_mapping_uses_region_relative_fd_offset() {
+        let region = MemoryManager::create_ram_region(
+            &None,
+            0,
+            GuestAddress(0x4000),
+            8192,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let guest_memory = GuestMemoryMmap::from_arc_regions(vec![region]).unwrap();
+
+        let (mappings, duplicated_fds) = MemoryManager::external_snapshot_mappings_from_ranges(
+            &guest_memory,
+            vec![super::MemoryRange {
+                gpa: 0x5000,
+                length: 4096,
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(duplicated_fds.len(), 1);
+        assert_eq!(mappings[0].guest_physical_addr, 0x5000);
+        assert_eq!(mappings[0].length, 4096);
+        assert_eq!(mappings[0].fd_offset, 4096);
+        assert!(mappings[0].fd_no >= 3);
+        fs::File::open(format!("/proc/self/fd/{}", mappings[0].fd_no)).unwrap();
+    }
+
+    #[test]
+    fn external_snapshot_handler_receives_json_and_returns_stdout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input_path = tmp.path().join("handler-input.json");
+        let handler_path = tmp.path().join("handler.sh");
+        write_executable(
+            &handler_path,
+            &format!(
+                "#!/bin/sh\nset -eu\ncat > '{}'\nprintf external-opaque\n",
+                input_path.display()
+            ),
+        );
+
+        let source = make_memfd(4096);
+        let duplicated_fd = ExternalSnapshotFd::duplicate(source.as_raw_fd()).unwrap();
+        let mapping = ExternalSnapshotMapping {
+            guest_physical_addr: 0x2000,
+            length: 4096,
+            fd_no: duplicated_fd.as_raw_fd(),
+            fd_offset: 128,
+        };
+
+        let output = MemoryManager::execute_external_snapshot_handler(
+            &handler_path,
+            &[mapping],
+            &[duplicated_fd],
+        )
+        .unwrap();
+
+        assert_eq!(output, b"external-opaque");
+        let input: Value = serde_json::from_slice(&fs::read(input_path).unwrap()).unwrap();
+        assert_eq!(input[0]["guest_physical_addr"], 0x2000);
+        assert_eq!(input[0]["length"], 4096);
+        assert_eq!(input[0]["fd_offset"], 128);
+        assert!(input[0]["fd_no"].as_i64().unwrap() >= 3);
+    }
+
+    #[test]
+    fn external_snapshot_handler_nonzero_exit_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let handler_path = tmp.path().join("handler.sh");
+        write_executable(
+            &handler_path,
+            "#!/bin/sh\ncat >/dev/null\necho handler failed >&2\nexit 7\n",
+        );
+
+        let source = make_memfd(4096);
+        let duplicated_fd = ExternalSnapshotFd::duplicate(source.as_raw_fd()).unwrap();
+        let mapping = ExternalSnapshotMapping {
+            guest_physical_addr: 0,
+            length: 4096,
+            fd_no: duplicated_fd.as_raw_fd(),
+            fd_offset: 0,
+        };
+
+        let err = MemoryManager::execute_external_snapshot_handler(
+            &handler_path,
+            &[mapping],
+            &[duplicated_fd],
+        )
+        .unwrap_err();
+
+        assert_snapshot_error_contains(err, "handler failed");
     }
 
     /// Punch an explicit hole into `f`. Tests use this instead of relying on

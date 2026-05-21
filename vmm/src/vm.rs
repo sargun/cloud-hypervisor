@@ -246,6 +246,9 @@ pub enum Error {
     #[error("Failed to validate config")]
     ConfigValidation(#[source] ValidationError),
 
+    #[error("External memory snapshot handler requires seccomp to be disabled or logging-only")]
+    ExternalSnapshotHandlerSeccomp,
+
     #[error("Too many virtio-vsock devices")]
     TooManyVsockDevices,
 
