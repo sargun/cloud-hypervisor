@@ -12,6 +12,7 @@ use std::fs::{File, OpenOptions, copy};
 use std::io::{Read, Seek, Write};
 #[cfg(not(feature = "mshv"))]
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -7608,6 +7609,12 @@ mod ivshmem {
     }
 
     #[test]
+    #[cfg(not(feature = "mshv"))]
+    fn test_snapshot_external_virtiomem() {
+        snapshot_restore_common::_test_snapshot_external_virtiomem();
+    }
+
+    #[test]
     #[cfg(not(feature = "mshv"))] // See issue #7437
     fn test_snapshot_restore_basic() {
         snapshot_restore_common::_test_snapshot_restore(false, false);
@@ -7698,6 +7705,103 @@ mod snapshot_restore_common {
             &latest_events,
             event_path
         ));
+    }
+
+    pub(crate) fn _test_snapshot_external_virtiomem() {
+        let disk_config = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME.to_string());
+        let guest = Guest::new(Box::new(disk_config));
+        let kernel_path = direct_kernel_boot_path();
+
+        let api_socket_source = format!("{}.1", temp_api_path(&guest.tmp_dir));
+        let event_path = temp_event_monitor_path(&guest.tmp_dir);
+        let handler_path = guest.tmp_dir.as_path().join("external-snapshot-handler.sh");
+        let handler_input_path = guest.tmp_dir.as_path().join("external-snapshot-input.json");
+        let opaque_data = b"external-snapshot-opaque";
+
+        fs::write(
+            &handler_path,
+            format!(
+                "#!/bin/sh\nset -eu\ncat > \"{}\"\nprintf external-snapshot-opaque\n",
+                handler_input_path.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&handler_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&handler_path, perms).unwrap();
+
+        let memory_params = format!(
+            "size=0,hotplug_method=virtio-mem,shared=on,external_snapshot_handler={}",
+            handler_path.to_str().unwrap()
+        );
+
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api_socket_source])
+            .args(["--event-monitor", format!("path={event_path}").as_str()])
+            .default_cpus()
+            .args(["--memory", memory_params.as_str()])
+            .args([
+                "--memory-zone",
+                "id=mem0,size=1G,hotplug_size=1G,hotplugged_size=1G,shared=on",
+            ])
+            .args(["--seccomp", "false"])
+            .args(["--kernel", kernel_path.to_str().unwrap()])
+            .default_disks()
+            .default_net()
+            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE])
+            .capture_output()
+            .spawn()
+            .unwrap();
+
+        let snapshot_dir = temp_snapshot_dir_path(&guest.tmp_dir);
+
+        let r = std::panic::catch_unwind(|| {
+            guest.wait_vm_boot().unwrap();
+            let total_memory = guest.get_total_memory().unwrap_or_default();
+            assert!(total_memory > 900_000, "total memory: {total_memory}");
+
+            snapshot_and_check_events(&api_socket_source, &snapshot_dir, &event_path);
+
+            let snapshot_dir_path = PathBuf::from(&snapshot_dir);
+            assert!(snapshot_dir_path.join("config.json").exists());
+            assert!(snapshot_dir_path.join("state.json").exists());
+            assert!(!snapshot_dir_path.join("memory-ranges").exists());
+
+            let handler_input: serde_json::Value =
+                serde_json::from_slice(&fs::read(&handler_input_path).unwrap()).unwrap();
+            let mappings = handler_input.as_array().unwrap();
+            assert!(!mappings.is_empty());
+
+            let mut last_gpa = None;
+            for mapping in mappings {
+                let gpa = mapping["guest_physical_addr"].as_u64().unwrap();
+                assert!(mapping["length"].as_u64().unwrap() > 0);
+                assert!(mapping["fd_no"].as_i64().unwrap() >= 3);
+                assert!(mapping["fd_offset"].as_u64().is_some());
+
+                if let Some(last_gpa) = last_gpa {
+                    assert!(last_gpa <= gpa);
+                }
+                last_gpa = Some(gpa);
+            }
+
+            let state: serde_json::Value =
+                serde_json::from_slice(&fs::read(snapshot_dir_path.join("state.json")).unwrap())
+                    .unwrap();
+            let memory_state = state["snapshots"]["memory-manager"]["snapshot_data"]["state"]
+                .as_str()
+                .unwrap();
+            let memory_state: serde_json::Value = serde_json::from_str(memory_state).unwrap();
+            let external_snapshot: Vec<u8> =
+                serde_json::from_value(memory_state["external_snapshot"].clone()).unwrap();
+            assert_eq!(external_snapshot, opaque_data);
+        });
+
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+
+        let _ = remove_dir_all(snapshot_dir.as_str());
     }
 
     pub(crate) fn _test_snapshot_restore(use_hotplug: bool, use_resume_option: bool) {
