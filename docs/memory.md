@@ -210,6 +210,11 @@ offset for each guest RAM range to the handler on stdin. The handler's stdout
 is stored as opaque memory snapshot data in `state.json`; Cloud Hypervisor does
 not create a `memory-ranges` file for such snapshots.
 
+Restoring this snapshot requires `--restore
+external_restore_handler=<handler_path>`. The restore handler receives the
+opaque snapshot data and userfaultfd-backed mappings, then serves faults for
+the externally stored memory contents.
+
 External handlers inherit the VMM process restrictions. With the default
 seccomp trap policy, external handlers are rejected; use `--seccomp false` or
 `--seccomp log` when this option is needed.

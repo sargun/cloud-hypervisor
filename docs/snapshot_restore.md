@@ -124,6 +124,21 @@ Current constraints for `memory_restore_mode=ondemand`:
 - `prefault=on` is not supported
 - the snapshot memory ranges must be page-aligned
 
+External memory snapshots created with `--memory
+external_snapshot_handler=<handler_path>` require a restore handler:
+
+```
+./cloud-hypervisor \
+    --api-socket /tmp/cloud-hypervisor.sock \
+    --restore source_url=file:///home/foo/snapshot,external_restore_handler=/usr/libexec/ch-restore
+```
+
+The restore handler receives a JSON object on stdin containing the opaque
+snapshot data string and a list of guest physical ranges. Each range includes
+the host address, length, logical snapshot offset, backing page size, and a
+userfaultfd number. Cloud Hypervisor registers every range with userfaultfd; if
+that setup fails, restore fails.
+
 ## Restore a VM with new Net FDs
 For a VM created with FDs explicitly passed to NetConfig, a set of valid FDs
 need to be provided along with the VM restore command in the following syntax:
