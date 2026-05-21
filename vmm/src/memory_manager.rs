@@ -14,7 +14,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Barrier, Mutex};
@@ -103,10 +103,19 @@ struct UffdHandler {
 }
 
 struct UffdRange {
+    guest_physical_addr: u64,
     host_addr: u64,
     length: u64,
     file_offset: u64,
     page_size: u64,
+}
+
+struct ExternalRestoreHandler {
+    child: Child,
+    stop_event: EventFd,
+    result_rx: Receiver<Result<(), io::Error>>,
+    handle: thread::JoinHandle<()>,
+    _uffd_fd: OwnedFd,
 }
 
 pub const MEMORY_MANAGER_ACPI_SIZE: usize = 0x18;
@@ -140,12 +149,30 @@ struct ExternalSnapshotMapping {
     fd_offset: u64,
 }
 
+#[derive(Debug, Serialize)]
+struct ExternalRestoreMapping {
+    guest_physical_addr: u64,
+    host_addr: u64,
+    length: u64,
+    fd_offset: u64,
+    page_size: u64,
+    userfault_fd_no: RawFd,
+}
+
+#[derive(Debug, Serialize)]
+struct ExternalRestoreInput {
+    opaque_data: String,
+    mappings: Vec<ExternalRestoreMapping>,
+}
+
 #[derive(Debug)]
-struct ExternalSnapshotFd {
+struct ExternalHandlerFd {
     fd: RawFd,
 }
 
-impl ExternalSnapshotFd {
+type ExternalSnapshotFd = ExternalHandlerFd;
+
+impl ExternalHandlerFd {
     fn duplicate(source: RawFd) -> io::Result<Self> {
         // SAFETY: FFI call. `source` is checked by the kernel.
         let fd = unsafe { libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 3) };
@@ -173,13 +200,13 @@ impl ExternalSnapshotFd {
     }
 }
 
-impl AsRawFd for ExternalSnapshotFd {
+impl AsRawFd for ExternalHandlerFd {
     fn as_raw_fd(&self) -> RawFd {
         self.fd
     }
 }
 
-impl Drop for ExternalSnapshotFd {
+impl Drop for ExternalHandlerFd {
     fn drop(&mut self) {
         // SAFETY: `fd` is owned by this wrapper and closed exactly once here.
         unsafe {
@@ -367,6 +394,7 @@ pub struct MemoryManager {
     // slots that the mapping is created in.
     guest_ram_mappings: Vec<GuestRamMapping>,
     uffd_handler: Option<UffdHandler>,
+    external_restore_handler: Option<ExternalRestoreHandler>,
 
     pub acpi_address: Option<GuestAddress>,
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -439,9 +467,65 @@ pub enum Error {
     #[error("Cannot restore VM because source URL is missing")]
     RestoreMissingSourceUrl,
 
-    /// Cannot restore VM because external memory snapshots are not supported.
-    #[error("Cannot restore VM because external memory snapshots are not supported")]
-    ExternalSnapshotRestoreUnsupported,
+    /// Cannot restore VM because external memory snapshot handler is missing.
+    #[error("Cannot restore external memory snapshot without an external restore handler")]
+    ExternalRestoreMissingHandler,
+
+    /// Cannot restore VM because external restore handler was provided for a non-external snapshot.
+    #[error("Cannot use external restore handler with a non-external memory snapshot")]
+    ExternalRestoreUnexpectedHandler,
+
+    /// Cannot restore VM because external memory snapshot ranges are missing.
+    #[error("Cannot restore external memory snapshot without memory range metadata")]
+    ExternalRestoreMissingMemoryRanges,
+
+    /// Cannot restore VM because external memory snapshot opaque data is not UTF-8.
+    #[error("Cannot restore external memory snapshot because opaque data is not UTF-8")]
+    ExternalRestoreOpaqueData(#[source] std::string::FromUtf8Error),
+
+    /// Cannot restore VM because external memory snapshots require virtio-mem.
+    #[error("Cannot restore external memory snapshot without hotplug_method=virtio-mem")]
+    ExternalRestoreRequiresVirtioMem,
+
+    /// Failed to duplicate the userfaultfd for the external restore handler.
+    #[error("Failed to duplicate userfaultfd for external restore handler")]
+    ExternalRestoreDuplicateUffd(#[source] io::Error),
+
+    /// Failed to serialize external restore handler input.
+    #[error("Failed to serialize external restore handler input")]
+    ExternalRestoreSerialize(#[source] serde_json::Error),
+
+    /// Failed to spawn external restore handler.
+    #[error("Failed to spawn external restore handler")]
+    ExternalRestoreSpawn(#[source] io::Error),
+
+    /// External restore handler stdin is unavailable.
+    #[error("External restore handler stdin is unavailable")]
+    ExternalRestoreStdinUnavailable,
+
+    /// Failed to write external restore handler input.
+    #[error("Failed to write external restore handler input")]
+    ExternalRestoreWriteInput(#[source] io::Error),
+
+    /// Failed to open pidfd for external restore handler.
+    #[error("Failed to open pidfd for external restore handler")]
+    ExternalRestorePidfd(#[source] io::Error),
+
+    /// Failed to check external restore handler status.
+    #[error("Failed to check external restore handler status")]
+    ExternalRestoreStatus(#[source] io::Error),
+
+    /// External restore handler exited during startup.
+    #[error("External restore handler exited during startup")]
+    ExternalRestoreExited,
+
+    /// External restore handler monitor failed to start.
+    #[error("External restore handler monitor failed to start")]
+    ExternalRestoreMonitorStartup,
+
+    /// External restore handler monitor failed.
+    #[error("External restore handler monitor failed")]
+    ExternalRestoreMonitor(#[source] io::Error),
 
     /// Cannot create the system allocator
     #[error("Cannot create the system allocator")]
@@ -1019,43 +1103,34 @@ impl MemoryManager {
         Ok(())
     }
 
-    /// Restore guest memory using userfaultfd for lazy demand paging.
-    ///
-    /// Instead of reading the entire snapshot into guest RAM upfront (which
-    /// blocks restore for hundreds of milliseconds at multi-GB sizes), this
-    /// registers the guest memory regions with a userfaultfd. A background
-    /// thread handles page faults by reading the corresponding page from the
-    /// snapshot file and copying it into guest memory via `UFFDIO_COPY`.
-    ///
-    /// This preserves the original memory mapping type (anonymous or shared),
-    /// making it compatible with VFIO device passthrough and shared-memory
-    /// guest RAM.
-    ///
-    /// Fails the restore if UFFD setup cannot be completed successfully.
-    ///
-    /// The handler thread keeps the snapshot file open while lazy restore
-    /// is active. The file must remain available until the VM is shut down or
-    /// all faulted pages have been served.
-    fn restore_by_uffd(
-        &mut self,
-        file_path: &Path,
-        saved_regions: &MemoryRangeTable,
-        exit_evt: &EventFd,
-    ) -> Result<(), Error> {
-        if saved_regions.is_empty() {
-            return Ok(());
-        }
+    fn base_page_size() -> u64 {
+        // SAFETY: FFI call. Trivially safe.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
+    }
 
+    fn memory_range_table_from_ranges(
+        ranges: impl IntoIterator<Item = MemoryRange>,
+    ) -> MemoryRangeTable {
+        let mut table = MemoryRangeTable::default();
+        for range in ranges {
+            table.push(range);
+        }
+        table
+    }
+
+    fn sorted_memory_range_table(saved_regions: &MemoryRangeTable) -> MemoryRangeTable {
+        let mut ranges = saved_regions.regions().to_vec();
+        ranges.sort_by_key(|range| range.gpa);
+        Self::memory_range_table_from_ranges(ranges)
+    }
+
+    fn register_uffd_ranges(
+        &self,
+        saved_regions: &MemoryRangeTable,
+    ) -> Result<(OwnedFd, Vec<UffdRange>, u64), Error> {
         let guest_memory = self.guest_memory.memory();
         let required_uffd_features = self.required_uffd_features();
-
-        // SAFETY: FFI call. Trivially safe.
-        let base_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
-
-        info!(
-            "UFFD restore: attempting demand-paged restore for {} region(s)",
-            saved_regions.regions().len()
-        );
+        let base_page_size = Self::base_page_size();
 
         if saved_regions
             .regions()
@@ -1064,8 +1139,6 @@ impl MemoryManager {
         {
             return Err(UffdError::UnalignedRanges.into());
         }
-
-        let snapshot_file = File::open(file_path).map_err(Error::SnapshotOpen)?;
 
         let uffd_fd = uffd::create(required_uffd_features).map_err(UffdError::Create)?;
 
@@ -1103,6 +1176,7 @@ impl MemoryManager {
                 .unwrap_or(base_page_size);
 
             handler_ranges.push(UffdRange {
+                guest_physical_addr: range.gpa,
                 host_addr,
                 length: range.length,
                 file_offset,
@@ -1111,6 +1185,47 @@ impl MemoryManager {
 
             file_offset += range.length;
         }
+
+        Ok((uffd_fd, handler_ranges, file_offset))
+    }
+
+    /// Restore guest memory using userfaultfd for lazy demand paging.
+    ///
+    /// Instead of reading the entire snapshot into guest RAM upfront (which
+    /// blocks restore for hundreds of milliseconds at multi-GB sizes), this
+    /// registers the guest memory regions with a userfaultfd. A background
+    /// thread handles page faults by reading the corresponding page from the
+    /// snapshot file and copying it into guest memory via `UFFDIO_COPY`.
+    ///
+    /// This preserves the original memory mapping type (anonymous or shared),
+    /// making it compatible with VFIO device passthrough and shared-memory
+    /// guest RAM.
+    ///
+    /// Fails the restore if UFFD setup cannot be completed successfully.
+    ///
+    /// The handler thread keeps the snapshot file open while lazy restore
+    /// is active. The file must remain available until the VM is shut down or
+    /// all faulted pages have been served.
+    fn restore_by_uffd(
+        &mut self,
+        file_path: &Path,
+        saved_regions: &MemoryRangeTable,
+        exit_evt: &EventFd,
+    ) -> Result<(), Error> {
+        if saved_regions.is_empty() {
+            return Ok(());
+        }
+
+        let base_page_size = Self::base_page_size();
+
+        info!(
+            "UFFD restore: attempting demand-paged restore for {} region(s)",
+            saved_regions.regions().len()
+        );
+
+        let snapshot_file = File::open(file_path).map_err(Error::SnapshotOpen)?;
+
+        let (uffd_fd, handler_ranges, file_offset) = self.register_uffd_ranges(saved_regions)?;
 
         info!(
             "UFFD restore: registered {} region(s), {} total bytes, spawning handler",
@@ -1199,6 +1314,263 @@ impl MemoryManager {
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
+        // SAFETY: FFI call. `pid` comes from a successfully spawned child and
+        // flags is zero, as required by pidfd_open(2).
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: pidfd_open returned a new owned file descriptor.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+        }
+    }
+
+    fn fd_is_readable(fd: RawFd) -> io::Result<bool> {
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+
+        // SAFETY: `pollfd` points to valid storage for one pollfd entry.
+        let ret = unsafe { libc::poll(&mut pollfd, 1, 0) };
+        if ret < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(ret > 0 && pollfd.revents != 0)
+        }
+    }
+
+    fn external_restore_monitor_loop(
+        pidfd: &OwnedFd,
+        stop_event: &EventFd,
+        exit_evt: &EventFd,
+        ready_tx: &SyncSender<()>,
+    ) -> Result<(), io::Error> {
+        const EVENT_STOP: u64 = 0;
+        const EVENT_PIDFD: u64 = 1;
+
+        let epoll_fd = epoll::create(true).map_err(io::Error::other)?;
+        // SAFETY: epoll_fd is valid and owned by this scope.
+        let _epoll_file = unsafe { File::from_raw_fd(epoll_fd) };
+
+        epoll::ctl(
+            epoll_fd,
+            epoll::ControlOptions::EPOLL_CTL_ADD,
+            stop_event.as_raw_fd(),
+            epoll::Event::new(epoll::Events::EPOLLIN, EVENT_STOP),
+        )
+        .map_err(io::Error::other)?;
+
+        epoll::ctl(
+            epoll_fd,
+            epoll::ControlOptions::EPOLL_CTL_ADD,
+            pidfd.as_raw_fd(),
+            epoll::Event::new(
+                epoll::Events::EPOLLIN | epoll::Events::EPOLLHUP,
+                EVENT_PIDFD,
+            ),
+        )
+        .map_err(io::Error::other)?;
+
+        ready_tx.send(()).ok();
+
+        let pidfd_events = (epoll::Events::EPOLLIN | epoll::Events::EPOLLHUP).bits();
+        let mut events = vec![epoll::Event::new(epoll::Events::empty(), 0); 2];
+        loop {
+            let num_events = match epoll::wait(epoll_fd, -1, &mut events) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+
+            let mut got_stop = false;
+            let mut got_pidfd = false;
+            for event in events.iter().take(num_events) {
+                if event.data == EVENT_STOP && (event.events & epoll::Events::EPOLLIN.bits()) != 0 {
+                    got_stop = true;
+                } else if event.data == EVENT_PIDFD && (event.events & pidfd_events) != 0 {
+                    got_pidfd = true;
+                }
+            }
+
+            if got_stop {
+                stop_event.read().ok();
+                return Ok(());
+            }
+
+            if got_pidfd {
+                error!("External restore handler exited unexpectedly");
+                exit_evt.write(1).ok();
+                return Err(io::Error::other(
+                    "external restore handler exited unexpectedly",
+                ));
+            }
+        }
+    }
+
+    fn start_external_restore_handler(
+        handler: &Path,
+        opaque_data: String,
+        handler_ranges: &[UffdRange],
+        uffd_fd: OwnedFd,
+        exit_evt: &EventFd,
+    ) -> Result<ExternalRestoreHandler, Error> {
+        let duplicated_uffd_fd = ExternalHandlerFd::duplicate(uffd_fd.as_raw_fd())
+            .map_err(Error::ExternalRestoreDuplicateUffd)?;
+        let mappings = handler_ranges
+            .iter()
+            .map(|range| ExternalRestoreMapping {
+                guest_physical_addr: range.guest_physical_addr,
+                host_addr: range.host_addr,
+                length: range.length,
+                fd_offset: range.file_offset,
+                page_size: range.page_size,
+                userfault_fd_no: duplicated_uffd_fd.as_raw_fd(),
+            })
+            .collect();
+        let input = serde_json::to_vec(&ExternalRestoreInput {
+            opaque_data,
+            mappings,
+        })
+        .map_err(Error::ExternalRestoreSerialize)?;
+        let child_fds = vec![duplicated_uffd_fd.as_raw_fd()];
+
+        let mut command = Command::new(handler);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        // SAFETY: The pre-exec closure only uses async-signal-safe fcntl calls
+        // through ExternalHandlerFd::clear_cloexec and does not allocate.
+        unsafe {
+            command.pre_exec(move || {
+                for fd in &child_fds {
+                    ExternalHandlerFd::clear_cloexec(*fd)?;
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = command.spawn().map_err(Error::ExternalRestoreSpawn)?;
+        let pidfd = match Self::pidfd_open(child.id()) {
+            Ok(pidfd) => pidfd,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::ExternalRestorePidfd(e));
+            }
+        };
+
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::ExternalRestoreStdinUnavailable);
+        };
+        if let Err(e) = stdin.write_all(&input) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::ExternalRestoreWriteInput(e));
+        }
+        drop(stdin);
+
+        if Self::fd_is_readable(pidfd.as_raw_fd()).map_err(Error::ExternalRestoreStatus)? {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::ExternalRestoreExited);
+        }
+
+        let stop_event = EventFd::new(libc::EFD_NONBLOCK).map_err(Error::EventFdFail)?;
+        let thread_stop_event = stop_event.try_clone().map_err(Error::EventFdFail)?;
+        let thread_exit_evt = exit_evt.try_clone().map_err(Error::EventFdFail)?;
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (result_tx, result_rx) = mpsc::sync_channel(1);
+        let handle = thread::Builder::new()
+            .name("external-restore-monitor".to_string())
+            .spawn(move || {
+                let result = Self::external_restore_monitor_loop(
+                    &pidfd,
+                    &thread_stop_event,
+                    &thread_exit_evt,
+                    &ready_tx,
+                );
+                result_tx.send(result).ok();
+            })
+            .map_err(Error::ExternalRestoreMonitor)?;
+
+        if ready_rx.recv().is_err() {
+            handle.join().ok();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::ExternalRestoreMonitorStartup);
+        }
+
+        if let Ok(Err(e)) = result_rx.try_recv() {
+            handle.join().ok();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::ExternalRestoreMonitor(e));
+        }
+
+        Ok(ExternalRestoreHandler {
+            child,
+            stop_event,
+            result_rx,
+            handle,
+            _uffd_fd: uffd_fd,
+        })
+    }
+
+    fn restore_external_snapshot_by_uffd(
+        &mut self,
+        handler: &Path,
+        opaque_data: String,
+        saved_regions: &MemoryRangeTable,
+        exit_evt: &EventFd,
+    ) -> Result<(), Error> {
+        if saved_regions.is_empty() {
+            return Err(Error::ExternalRestoreMissingMemoryRanges);
+        }
+
+        let saved_regions = Self::sorted_memory_range_table(saved_regions);
+        info!(
+            "External restore: registering {} region(s) with userfaultfd",
+            saved_regions.regions().len()
+        );
+        let (uffd_fd, handler_ranges, total_len) = self.register_uffd_ranges(&saved_regions)?;
+        let external_restore_handler = Self::start_external_restore_handler(
+            handler,
+            opaque_data,
+            &handler_ranges,
+            uffd_fd,
+            exit_evt,
+        )?;
+        self.external_restore_handler = Some(external_restore_handler);
+
+        info!("External restore: handler started for {total_len} bytes");
+
+        Ok(())
+    }
+
+    fn stop_external_restore_handler(&mut self) {
+        if let Some(mut external_restore_handler) = self.external_restore_handler.take() {
+            external_restore_handler.stop_event.write(1).ok();
+            external_restore_handler.handle.join().ok();
+
+            match external_restore_handler.result_rx.try_recv() {
+                Ok(Err(e)) => error!("External restore handler monitor terminated with error: {e}"),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    warn!("External restore handler monitor terminated unexpectedly");
+                }
+                _ => {}
+            }
+
+            let _ = external_restore_handler.child.kill();
+            let _ = external_restore_handler.child.wait();
         }
     }
 
@@ -1843,6 +2215,7 @@ impl MemoryManager {
             memory_zones,
             guest_ram_mappings: Vec::new(),
             uffd_handler: None,
+            external_restore_handler: None,
             acpi_address,
             log_dirty: dynamic, // Cannot log dirty pages on a TD
             arch_mem_regions,
@@ -1864,6 +2237,7 @@ impl MemoryManager {
         source_url: Option<&str>,
         prefault: bool,
         memory_restore_mode: MemoryRestoreMode,
+        external_restore_handler: Option<&Path>,
         phys_bits: u8,
         exit_evt: &EventFd,
     ) -> Result<Arc<Mutex<MemoryManager>>, Error> {
@@ -1873,9 +2247,6 @@ impl MemoryManager {
 
             let mem_snapshot: MemoryManagerSnapshotData =
                 snapshot.to_state().map_err(Error::Restore)?;
-            if mem_snapshot.external_snapshot.is_some() {
-                return Err(Error::ExternalSnapshotRestoreUnsupported);
-            }
 
             let mm = MemoryManager::new(
                 vm,
@@ -1888,7 +2259,23 @@ impl MemoryManager {
                 Default::default(),
             )?;
 
-            if memory_restore_mode == MemoryRestoreMode::OnDemand {
+            if let Some(external_snapshot) = mem_snapshot.external_snapshot {
+                let handler =
+                    external_restore_handler.ok_or(Error::ExternalRestoreMissingHandler)?;
+                if config.hotplug_method != HotplugMethod::VirtioMem {
+                    return Err(Error::ExternalRestoreRequiresVirtioMem);
+                }
+                let opaque_data = String::from_utf8(external_snapshot)
+                    .map_err(Error::ExternalRestoreOpaqueData)?;
+                mm.lock().unwrap().restore_external_snapshot_by_uffd(
+                    handler,
+                    opaque_data,
+                    &mem_snapshot.memory_ranges,
+                    exit_evt,
+                )?;
+            } else if external_restore_handler.is_some() {
+                return Err(Error::ExternalRestoreUnexpectedHandler);
+            } else if memory_restore_mode == MemoryRestoreMode::OnDemand {
                 mm.lock().unwrap().restore_by_uffd(
                     &memory_file_path,
                     &mem_snapshot.memory_ranges,
@@ -2764,14 +3151,6 @@ impl MemoryManager {
         Ok((mappings, duplicated_fds))
     }
 
-    fn external_snapshot_mappings(
-        &self,
-    ) -> std::result::Result<(Vec<ExternalSnapshotMapping>, Vec<ExternalSnapshotFd>), MigratableError>
-    {
-        let guest_memory = self.guest_memory.memory();
-        Self::external_snapshot_mappings_from_ranges(&guest_memory, self.external_snapshot_ranges())
-    }
-
     fn execute_external_snapshot_handler(
         handler: &Path,
         mappings: &[ExternalSnapshotMapping],
@@ -2846,8 +3225,11 @@ impl MemoryManager {
     fn run_external_snapshot_handler(
         &self,
         handler: &Path,
+        ranges: Vec<MemoryRange>,
     ) -> std::result::Result<Vec<u8>, MigratableError> {
-        let (mappings, duplicated_fds) = self.external_snapshot_mappings()?;
+        let guest_memory = self.guest_memory.memory();
+        let (mappings, duplicated_fds) =
+            Self::external_snapshot_mappings_from_ranges(&guest_memory, ranges)?;
         Self::execute_external_snapshot_handler(handler, &mappings, &duplicated_fds)
     }
 
@@ -2893,9 +3275,10 @@ impl MemoryManager {
     fn snapshot_data_with_external_snapshot(
         &self,
         external_snapshot: Option<Vec<u8>>,
+        memory_ranges: MemoryRangeTable,
     ) -> MemoryManagerSnapshotData {
         MemoryManagerSnapshotData {
-            memory_ranges: self.snapshot_memory_ranges.clone(),
+            memory_ranges,
             guest_ram_mappings: self.guest_ram_mappings.clone(),
             start_of_device_area: self.start_of_device_area.0,
             boot_ram: self.boot_ram,
@@ -2910,7 +3293,7 @@ impl MemoryManager {
     }
 
     pub fn snapshot_data(&self) -> MemoryManagerSnapshotData {
-        self.snapshot_data_with_external_snapshot(None)
+        self.snapshot_data_with_external_snapshot(None, self.snapshot_memory_ranges.clone())
     }
 
     pub fn memory_slot_fds(&self) -> HashMap<u32, RawFd> {
@@ -3352,6 +3735,7 @@ impl Pausable for MemoryManager {}
 
 impl Drop for MemoryManager {
     fn drop(&mut self) {
+        self.stop_external_restore_handler();
         self.stop_uffd_handler();
     }
 }
@@ -3379,11 +3763,18 @@ impl Snapshottable for MemoryManager {
 
     fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
         if let Some(handler) = self.external_snapshot_handler.clone() {
-            let external_snapshot = self.run_external_snapshot_handler(&handler)?;
+            let external_snapshot_ranges = self.external_snapshot_ranges();
+            let external_snapshot_memory_ranges =
+                Self::memory_range_table_from_ranges(external_snapshot_ranges.clone());
+            let external_snapshot =
+                self.run_external_snapshot_handler(&handler, external_snapshot_ranges)?;
             self.snapshot_memory_ranges = MemoryRangeTable::default();
 
             return Ok(Snapshot::from_data(SnapshotData::new_from_state(
-                &self.snapshot_data_with_external_snapshot(Some(external_snapshot)),
+                &self.snapshot_data_with_external_snapshot(
+                    Some(external_snapshot),
+                    external_snapshot_memory_ranges,
+                ),
             )?));
         }
 

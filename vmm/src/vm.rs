@@ -19,6 +19,7 @@ use std::mem::size_of;
 use std::num::Wrapping;
 use std::ops::Deref;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "riscv64"))]
 use std::time::Instant;
@@ -248,6 +249,9 @@ pub enum Error {
 
     #[error("External memory snapshot handler requires seccomp to be disabled or logging-only")]
     ExternalSnapshotHandlerSeccomp,
+
+    #[error("External memory restore handler requires seccomp to be disabled or logging-only")]
+    ExternalRestoreHandlerSeccomp,
 
     #[error("Too many virtio-vsock devices")]
     TooManyVsockDevices,
@@ -1339,6 +1343,7 @@ impl Vm {
         source_url: Option<&str>,
         prefault: Option<bool>,
         memory_restore_mode: Option<MemoryRestoreMode>,
+        external_restore_handler: Option<&Path>,
     ) -> Result<Self> {
         trace_scoped!("Vm::new");
 
@@ -1394,6 +1399,7 @@ impl Vm {
                     source_url,
                     prefault.unwrap_or(false),
                     memory_restore_mode.unwrap_or_default(),
+                    external_restore_handler,
                     phys_bits,
                     &exit_evt,
                 )
