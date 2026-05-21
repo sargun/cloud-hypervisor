@@ -416,6 +416,12 @@ pub enum ValidationError {
     /// Invalid to set both 'mergeable' and 'shared' for memory
     #[error("Invalid to set both 'mergeable' and 'shared' for memory")]
     InvalidSharedMemoryWithMergeable,
+    /// External memory snapshot requires virtio-mem.
+    #[error("External memory snapshot requires hotplug_method=virtio-mem")]
+    ExternalSnapshotRequiresVirtioMem,
+    /// External memory snapshot requires a virtio-mem hotplug region.
+    #[error("External memory snapshot requires at least one hotplug_size")]
+    ExternalSnapshotRequiresHotplugSize,
 }
 
 type ValidationResult<T> = std::result::Result<T, ValidationError>;
@@ -968,7 +974,8 @@ impl MemoryConfig {
             .add("hugepages")
             .add("hugepage_size")
             .add("prefault")
-            .add("thp");
+            .add("thp")
+            .add("external_snapshot_handler");
         parser.parse(memory).map_err(Error::ParseMemory)?;
 
         let size = parser
@@ -1017,6 +1024,7 @@ impl MemoryConfig {
             .map_err(Error::ParseMemory)?
             .unwrap_or(Toggle(true))
             .0;
+        let external_snapshot_handler = parser.get("external_snapshot_handler").map(PathBuf::from);
 
         let zones: Option<Vec<MemoryZoneConfig>> = if let Some(memory_zones) = &memory_zones {
             let mut zones = Vec::new();
@@ -1111,6 +1119,7 @@ impl MemoryConfig {
             prefault,
             zones,
             thp,
+            external_snapshot_handler,
         })
     }
 
@@ -3110,6 +3119,23 @@ impl VmConfig {
             }
         }
 
+        if self.memory.external_snapshot_handler.is_some() {
+            if self.memory.hotplug_method != HotplugMethod::VirtioMem {
+                return Err(ValidationError::ExternalSnapshotRequiresVirtioMem);
+            }
+
+            let has_hotplug_size = self.memory.hotplug_size.is_some()
+                || self
+                    .memory
+                    .zones
+                    .iter()
+                    .flatten()
+                    .any(|zone| zone.hotplug_size.is_some());
+            if !has_hotplug_size {
+                return Err(ValidationError::ExternalSnapshotRequiresHotplugSize);
+            }
+        }
+
         if let Some(user_devices) = &self.user_devices {
             if !user_devices.is_empty() && !self.backed_by_shared_memory() {
                 return Err(ValidationError::UserDevicesRequireSharedMemory);
@@ -3886,6 +3912,13 @@ mod unit_tests {
                 hugepage_size: Some(2 << 20),
                 size: 1 << 30,
                 hugepages: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            MemoryConfig::parse("external_snapshot_handler=/tmp/ch-snapshot", None)?,
+            MemoryConfig {
+                external_snapshot_handler: Some(PathBuf::from("/tmp/ch-snapshot")),
                 ..Default::default()
             }
         );
@@ -5020,6 +5053,7 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
                 prefault: false,
                 zones: None,
                 thp: true,
+                external_snapshot_handler: None,
             },
             payload: Some(PayloadConfig {
                 kernel: Some(PathBuf::from("/path/to/kernel")),
@@ -5405,6 +5439,28 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
             invalid_config.validate(),
             Err(ValidationError::InvalidSharedMemoryWithMergeable)
         );
+
+        let mut invalid_config = valid_config.clone();
+        invalid_config.memory.external_snapshot_handler = Some(PathBuf::from("/tmp/ch-snapshot"));
+        assert_eq!(
+            invalid_config.validate(),
+            Err(ValidationError::ExternalSnapshotRequiresVirtioMem)
+        );
+
+        let mut invalid_config = valid_config.clone();
+        invalid_config.memory.external_snapshot_handler = Some(PathBuf::from("/tmp/ch-snapshot"));
+        invalid_config.memory.hotplug_method = HotplugMethod::VirtioMem;
+        assert_eq!(
+            invalid_config.validate(),
+            Err(ValidationError::ExternalSnapshotRequiresHotplugSize)
+        );
+
+        let mut still_valid_config = valid_config.clone();
+        still_valid_config.memory.external_snapshot_handler =
+            Some(PathBuf::from("/tmp/ch-snapshot"));
+        still_valid_config.memory.hotplug_method = HotplugMethod::VirtioMem;
+        still_valid_config.memory.hotplug_size = Some(1 << 30);
+        still_valid_config.validate().unwrap();
 
         let mut still_valid_config = valid_config.clone();
         still_valid_config.platform = Some(platform_fixture());

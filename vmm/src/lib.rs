@@ -2699,6 +2699,7 @@ mod unit_tests {
                 prefault: false,
                 zones: None,
                 thp: true,
+                external_snapshot_handler: None,
             },
             payload: Some(PayloadConfig {
                 kernel: Some(PathBuf::from("/path/to/kernel")),

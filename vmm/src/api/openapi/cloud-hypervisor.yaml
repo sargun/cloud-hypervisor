@@ -878,6 +878,8 @@ components:
         thp:
           type: boolean
           default: true
+        external_snapshot_handler:
+          type: string
         zones:
           type: array
           items:

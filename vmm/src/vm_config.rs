@@ -230,6 +230,8 @@ pub struct MemoryConfig {
     pub zones: Option<Vec<MemoryZoneConfig>>,
     #[serde(default = "default_memoryconfig_thp")]
     pub thp: bool,
+    #[serde(default)]
+    pub external_snapshot_handler: Option<PathBuf>,
 }
 
 pub const DEFAULT_MEMORY_MB: u64 = 512;
@@ -248,6 +250,7 @@ impl Default for MemoryConfig {
             prefault: false,
             zones: None,
             thp: true,
+            external_snapshot_handler: None,
         }
     }
 }
