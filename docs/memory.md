@@ -21,12 +21,13 @@ struct MemoryConfig {
     hugepage_size: Option<u64>,
     prefault: bool,
     thp: bool,
+    external_snapshot_handler: Option<PathBuf>,
     zones: Option<Vec<MemoryZoneConfig>>,
 }
 ```
 
 ```
---memory <memory>	Memory parameters "size=<guest_memory_size>,mergeable=on|off,shared=on|off,hugepages=on|off,hugepage_size=<hugepage_size>,hotplug_method=acpi|virtio-mem,hotplug_size=<hotpluggable_memory_size>,hotplugged_size=<hotplugged_memory_size>,prefault=on|off,thp=on|off" [default: size=512M,thp=on]
+--memory <memory>	Memory parameters "size=<guest_memory_size>,mergeable=on|off,shared=on|off,hugepages=on|off,hugepage_size=<hugepage_size>,hotplug_method=acpi|virtio-mem,hotplug_size=<hotpluggable_memory_size>,hotplugged_size=<hotplugged_memory_size>,prefault=on|off,thp=on|off,external_snapshot_handler=<handler_path>" [default: size=512M,thp=on]
 ```
 
 ### `size`
@@ -194,6 +195,29 @@ _Example_
 
 ```
 --memory size=1G,thp=on
+```
+
+### `external_snapshot_handler`
+
+Path to an executable that captures guest memory for VM snapshot. This option
+is only valid with `hotplug_method=virtio-mem` and at least one virtio-mem
+hotplug region. All guest RAM ranges included in the snapshot must be backed
+by a file descriptor and mapped shared.
+
+When this option is set, Cloud Hypervisor passes a JSON array describing the
+guest physical address, length, file descriptor number, and file descriptor
+offset for each guest RAM range to the handler on stdin. The handler's stdout
+is stored as opaque memory snapshot data in `state.json`; Cloud Hypervisor does
+not create a `memory-ranges` file for such snapshots.
+
+External handlers inherit the VMM process restrictions. With the default
+seccomp trap policy, external handlers are rejected; use `--seccomp false` or
+`--seccomp log` when this option is needed.
+
+_Example_
+
+```
+--memory size=0,hotplug_method=virtio-mem,external_snapshot_handler=/usr/libexec/ch-snapshot
 ```
 
 ## Advanced Parameters
