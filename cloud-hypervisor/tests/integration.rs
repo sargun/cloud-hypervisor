@@ -7714,21 +7714,134 @@ mod snapshot_restore_common {
 
         let api_socket_source = format!("{}.1", temp_api_path(&guest.tmp_dir));
         let event_path = temp_event_monitor_path(&guest.tmp_dir);
-        let handler_path = guest.tmp_dir.as_path().join("external-snapshot-handler.sh");
+        let handler_path = guest.tmp_dir.as_path().join("external-snapshot-handler.py");
+        let restore_handler_path = guest.tmp_dir.as_path().join("external-restore-handler.py");
         let handler_input_path = guest.tmp_dir.as_path().join("external-snapshot-input.json");
-        let opaque_data = b"external-snapshot-opaque";
+        let memory_store_path = guest.tmp_dir.as_path().join("external-memory.bin");
+        let marker = "external-roundtrip";
 
         fs::write(
             &handler_path,
-            format!(
-                "#!/bin/sh\nset -eu\ncat > \"{}\"\nprintf external-snapshot-opaque\n",
-                handler_input_path.display()
-            ),
+            r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+input_path = "__INPUT__"
+storage_path = "__STORAGE__"
+raw = sys.stdin.buffer.read()
+with open(input_path, "wb") as input_file:
+    input_file.write(raw)
+mappings = sorted(json.loads(raw), key=lambda m: m["guest_physical_addr"])
+with open(storage_path, "wb") as output_file:
+    for mapping in mappings:
+        fd = int(mapping["fd_no"])
+        offset = int(mapping["fd_offset"])
+        remaining = int(mapping["length"])
+        while remaining:
+            size = min(remaining, 1024 * 1024)
+            chunk = os.pread(fd, size, offset)
+            if not chunk:
+                raise RuntimeError("short read from memory backing fd")
+            output_file.write(chunk)
+            offset += len(chunk)
+            remaining -= len(chunk)
+sys.stdout.buffer.write(storage_path.encode())
+"#
+            .replace("__INPUT__", handler_input_path.to_str().unwrap())
+            .replace("__STORAGE__", memory_store_path.to_str().unwrap()),
         )
         .unwrap();
         let mut perms = fs::metadata(&handler_path).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&handler_path, perms).unwrap();
+
+        fs::write(
+            &restore_handler_path,
+            r#"#!/usr/bin/env python3
+import ctypes
+import errno
+import fcntl
+import json
+import os
+import select
+import struct
+import sys
+import time
+
+UFFDIO_COPY = 0xC028AA03
+UFFDIO_WAKE = 0x8010AA02
+UFFD_EVENT_PAGEFAULT = 0x12
+
+request = json.load(sys.stdin)
+mappings = sorted(request["mappings"], key=lambda m: m["host_addr"])
+data_fd = os.open(request["opaque_data"], os.O_RDONLY)
+uffd_fds = sorted({int(m["userfault_fd_no"]) for m in mappings})
+
+poller = select.poll()
+for fd in uffd_fds:
+    poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+
+def find_mapping(page_addr):
+    for mapping in mappings:
+        start = int(mapping["host_addr"])
+        end = start + int(mapping["length"])
+        if page_addr >= start and page_addr < end:
+            return mapping
+    raise RuntimeError(f"fault address {page_addr:#x} outside restore mappings")
+
+while True:
+    for fd, events in poller.poll():
+        if events & (select.POLLHUP | select.POLLERR) and not events & select.POLLIN:
+            sys.exit(0)
+        if not events & select.POLLIN:
+            continue
+
+        try:
+            msg = os.read(fd, 32)
+        except BlockingIOError:
+            continue
+        if not msg:
+            sys.exit(0)
+        if len(msg) != 32:
+            raise RuntimeError("short read from userfaultfd")
+
+        event, _r1, _r2, _r3, _flags, fault_addr, _pad = struct.unpack("=BBHIQQQ", msg)
+        if event != UFFD_EVENT_PAGEFAULT:
+            continue
+
+        mapping = find_mapping(fault_addr)
+        page_size = int(mapping["page_size"])
+        host_addr = int(mapping["host_addr"])
+        page_addr = fault_addr & ~(page_size - 1)
+        file_offset = int(mapping["fd_offset"]) + page_addr - host_addr
+        page = os.pread(data_fd, page_size, file_offset)
+        if len(page) < page_size:
+            page += b"\0" * (page_size - len(page))
+        src = ctypes.create_string_buffer(page)
+
+        while True:
+            copy = bytearray(
+                struct.pack("=QQQQq", page_addr, ctypes.addressof(src), page_size, 0, 0)
+            )
+            try:
+                fcntl.ioctl(fd, UFFDIO_COPY, copy, True)
+                break
+            except OSError as err:
+                if err.errno == errno.EEXIST:
+                    wake = bytearray(struct.pack("=QQ", page_addr, page_size))
+                    fcntl.ioctl(fd, UFFDIO_WAKE, wake, True)
+                    break
+                if err.errno == errno.EAGAIN:
+                    time.sleep(0)
+                    continue
+                raise
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&restore_handler_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&restore_handler_path, perms).unwrap();
 
         let memory_params = format!(
             "size=0,hotplug_method=virtio-mem,shared=on,external_snapshot_handler={}",
@@ -7759,6 +7872,11 @@ mod snapshot_restore_common {
             guest.wait_vm_boot().unwrap();
             let total_memory = guest.get_total_memory().unwrap_or_default();
             assert!(total_memory > 900_000, "total memory: {total_memory}");
+            guest
+                .ssh_command(&format!(
+                    "printf {marker} > /dev/shm/ch-external-snapshot-marker"
+                ))
+                .unwrap();
 
             snapshot_and_check_events(&api_socket_source, &snapshot_dir, &event_path);
 
@@ -7794,7 +7912,80 @@ mod snapshot_restore_common {
             let memory_state: serde_json::Value = serde_json::from_str(memory_state).unwrap();
             let external_snapshot: Vec<u8> =
                 serde_json::from_value(memory_state["external_snapshot"].clone()).unwrap();
-            assert_eq!(external_snapshot, opaque_data);
+            assert_eq!(
+                external_snapshot,
+                memory_store_path.to_str().unwrap().as_bytes()
+            );
+            assert!(
+                !memory_state["memory_ranges"]["data"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+
+        let api_socket_restored = format!("{}.2", temp_api_path(&guest.tmp_dir));
+        let event_path_restored = format!("{}.2", temp_event_monitor_path(&guest.tmp_dir));
+        let restore_params = format!(
+            "source_url=file://{snapshot_dir},external_restore_handler={}",
+            restore_handler_path.to_str().unwrap()
+        );
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api_socket_restored])
+            .args([
+                "--event-monitor",
+                format!("path={event_path_restored}").as_str(),
+            ])
+            .args(["--restore", restore_params.as_str()])
+            .args(["--seccomp", "false"])
+            .capture_output()
+            .spawn()
+            .unwrap();
+
+        let latest_events = [&MetaEvent {
+            event: "restored".to_string(),
+            device_id: None,
+        }];
+        assert!(wait_for_latest_events_exact(
+            Duration::from_secs(30),
+            &latest_events,
+            &event_path_restored
+        ));
+
+        let r = std::panic::catch_unwind(|| {
+            assert!(wait_until(Duration::from_secs(30), || remote_command(
+                &api_socket_restored,
+                "info",
+                None
+            )));
+            assert!(remote_command(&api_socket_restored, "resume", None));
+
+            let latest_events = [
+                &MetaEvent {
+                    event: "resuming".to_string(),
+                    device_id: None,
+                },
+                &MetaEvent {
+                    event: "resumed".to_string(),
+                    device_id: None,
+                },
+            ];
+            assert!(wait_for_latest_events_exact(
+                Duration::from_secs(30),
+                &latest_events,
+                &event_path_restored
+            ));
+
+            assert_eq!(
+                guest
+                    .ssh_command("cat /dev/shm/ch-external-snapshot-marker")
+                    .unwrap(),
+                marker
+            );
         });
 
         kill_child(&mut child);
